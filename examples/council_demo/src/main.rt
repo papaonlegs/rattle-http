@@ -1,0 +1,183 @@
+//! A small server in the Council's shape, on exo_http_rt and rattle_http: a route table,
+//! a per-route bearer guard, a JSON POST with a 64 KiB limit, an HTML page, a plain-text
+//! health check, and `cache-control: no-store` on every answer.
+//!
+//! Usage: `council_demo [ADDR]` (default `127.0.0.1:8088`). The demo key is `demo-key`.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use exo_http_rt::policy::bearer;
+use exo_http_rt::response::push_decimal;
+use exo_http_rt::{Admission, Config, Handler, Head, NoStream, Request, Response, Server};
+use rattle_http::{Form, Matched, Params, Routes};
+
+/// The largest JSON body read, as the Council's `MAX_JSON`.
+const MAX_JSON: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+enum Page {
+    Health,
+    Whoami,
+    Echo,
+    Round,
+}
+
+#[derive(Drop)]
+struct Ticket {
+    page: Page,
+    params: Params,
+    query: Form,
+}
+
+#[derive(Drop)]
+struct App {
+    routes: Routes<Page>,
+    key: String,
+}
+
+fn no_store(response: Response) -> Response {
+    response.header("cache-control", "no-store")
+}
+
+/// `{"ok":false,"error":MESSAGE}`; MESSAGE is a constant without quotes or backslashes.
+fn error(status: u16, message: &str) -> Response {
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(b"{\"ok\":false,\"error\":\"");
+    body.extend_from_slice(message.as_bytes());
+    body.extend_from_slice(b"\"}");
+    no_store(Response::json(status, body))
+}
+
+fn escape_html(text: &[u8], out: &mut Vec<u8>) {
+    for &b in text {
+        match b {
+            b'&' => out.extend_from_slice(b"&amp;"),
+            b'<' => out.extend_from_slice(b"&lt;"),
+            b'>' => out.extend_from_slice(b"&gt;"),
+            b'"' => out.extend_from_slice(b"&quot;"),
+            b'\'' => out.extend_from_slice(b"&#39;"),
+            _ => out.push(b),
+        }
+    }
+}
+
+fn guarded(page: Page) -> bool {
+    page == Page::Whoami || page == Page::Echo
+}
+
+fn is_json(head: &Head) -> bool {
+    match head.header("content-type") {
+        Some(value) => {
+            let bytes = value.as_bytes();
+            match bytes.get(..16) {
+                Some(start) => start.eq_ignore_ascii_case(b"application/json"),
+                None => false,
+            }
+        }
+        None => false,
+    }
+}
+
+impl Handler for App {
+    type Ticket = Ticket;
+    type Stream = NoStream;
+
+    fn admit(&self, head: &Head, _peer: SocketAddr) -> Admission<Ticket, NoStream> {
+        let query = match Form::parse(head.query().unwrap_or("").as_bytes()) {
+            Some(form) => form,
+            None => return Admission::Reject(error(400, "Bad query string.")),
+        };
+        let (page, params) = match self.routes.find(head.method.as_str(), head.path()) {
+            Matched::Found { target, params } => (*target, params),
+            Matched::NotFound => return Admission::Reject(error(404, "Not found.")),
+            Matched::MethodNotAllowed { allow } => {
+                return Admission::Reject(error(405, "Method not allowed.").header("allow", &allow));
+            }
+        };
+        if guarded(page) && bearer(head) != Some(self.key.as_str()) {
+            return Admission::Reject(
+                error(401, "Missing or wrong key.").header("www-authenticate", "Bearer realm=\"council\""),
+            );
+        }
+        if page == Page::Echo && !is_json(head) {
+            return Admission::Reject(error(415, "Send JSON."));
+        }
+        let max_body = if page == Page::Echo { MAX_JSON } else { 0 };
+        Admission::Accept { ticket: Ticket { page, params, query }, max_body }
+    }
+
+    fn handle(&self, ticket: Ticket, request: Request, _peer: SocketAddr) -> Response {
+        match ticket.page {
+            Page::Health => no_store(Response::text(200, "ok\n")),
+            Page::Whoami => no_store(Response::json(200, b"{\"ok\":true,\"text\":\"demo\"}".to_vec())),
+            Page::Echo => {
+                let body = &request.body;
+                let first = body.iter().find(|b| !b.is_ascii_whitespace()).copied();
+                if first != Some(b'{') {
+                    return error(400, "Send a JSON object.");
+                }
+                let mut out: Vec<u8> = Vec::new();
+                out.extend_from_slice(b"{\"ok\":true,\"bytes\":");
+                push_decimal(body.len() as u64, &mut out);
+                out.extend_from_slice(b",\"echo\":");
+                out.extend_from_slice(body);
+                out.extend_from_slice(b"}");
+                no_store(Response::json(200, out))
+            }
+            Page::Round => {
+                let rid = ticket.params.int("rid").unwrap_or(0);
+                let sig = ticket.query.get("sig").unwrap_or(b"");
+                let mut out: Vec<u8> = Vec::new();
+                out.extend_from_slice(b"<!doctype html><html lang=en><head><meta charset=utf-8><title>Round ");
+                push_decimal(rid, &mut out);
+                out.extend_from_slice(b"</title></head><body><h1>Round ");
+                push_decimal(rid, &mut out);
+                out.extend_from_slice(b"</h1><p>sig: ");
+                escape_html(sig, &mut out);
+                out.extend_from_slice(b"</p></body></html>\n");
+                no_store(
+                    Response::new(200)
+                        .header("content-type", "text/html; charset=utf-8")
+                        .header("x-frame-options", "DENY")
+                        .header("x-content-type-options", "nosniff")
+                        .header("content-security-policy", "default-src 'none'; frame-ancestors 'none'")
+                        .body(out),
+                )
+            }
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn main() {
+    let wanted = std::env::args().nth(1).unwrap_or_else(|| "127.0.0.1:8088".to_owned());
+    let addr: SocketAddr = match wanted.parse() {
+        Ok(addr) => addr,
+        Err(_) => {
+            eprintln!("not an address: {}", wanted);
+            std::process::exit(2);
+        }
+    };
+    let server = match Server::bind(addr) {
+        Ok(server) => server,
+        Err(e) => {
+            eprintln!("bind {}: {}", addr, e);
+            std::process::exit(1);
+        }
+    };
+    let routes = Routes::new()
+        .add("GET", "/health", Page::Health)
+        .add("GET", "/api/whoami", Page::Whoami)
+        .add("POST", "/api/echo", Page::Echo)
+        .add("GET", "/r/{rid:int}", Page::Round);
+    let app = App { routes, key: "demo-key".to_owned() };
+    let mut config = Config::contract(false);
+    // The contract leaves body and write deadlines off; a public door wants them on.
+    config.body_timeout = Some(Duration::from_secs(10));
+    config.write_timeout = Some(Duration::from_secs(10));
+    println!("listening on {}", server.local_addr());
+    server.serve(config, Arc::new(app));
+}

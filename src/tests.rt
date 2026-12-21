@@ -1,0 +1,169 @@
+//! Unit tests for the route table and the form decoder.
+
+use crate::form::{Form, percent_decode};
+use crate::route::{Matched, Routes};
+
+#[test]
+fn escapes_and_plus_are_decoded() {
+    assert!(percent_decode(b"a%20b+c", true) == Some(b"a b c".to_vec()));
+    assert!(percent_decode(b"a%20b+c", false) == Some(b"a b+c".to_vec()));
+    assert!(percent_decode(b"%e2%82%AC", false) == Some(vec![0xe2, 0x82, 0xac]));
+    assert!(percent_decode(b"%ff%00", false) == Some(vec![0xff, 0x00]));
+    assert!(percent_decode(b"", true) == Some(Vec::new()));
+}
+
+#[test]
+fn malformed_escapes_are_refused() {
+    assert!(percent_decode(b"%", true).is_none());
+    assert!(percent_decode(b"%2", true).is_none());
+    assert!(percent_decode(b"%g0", true).is_none());
+    assert!(percent_decode(b"%0g", true).is_none());
+    assert!(percent_decode(b"ab%", true).is_none());
+}
+
+#[test]
+fn forms_split_at_amp_and_first_equals() {
+    let form = match Form::parse(b"exp=1700000000&sig=ab%2Fcd&empty=&flag&&x=a=b") {
+        Some(form) => form,
+        None => {
+            assert!(false);
+            return;
+        }
+    };
+    assert!(form.pairs().len() == 5);
+    assert!(form.get_str("exp") == Some("1700000000"));
+    assert!(form.get_str("sig") == Some("ab/cd"));
+    assert!(form.get_str("empty") == Some(""));
+    assert!(form.get_str("flag") == Some(""));
+    assert!(form.get_str("x") == Some("a=b"));
+    assert!(form.get("missing").is_none());
+}
+
+#[test]
+fn the_first_of_repeated_names_wins() {
+    match Form::parse(b"a=1&a=2") {
+        Some(form) => assert!(form.get_str("a") == Some("1")),
+        None => assert!(false),
+    }
+}
+
+#[test]
+fn a_form_with_a_bad_escape_is_refused() {
+    assert!(Form::parse(b"a=%zz").is_none());
+    assert!(Form::parse(b"%=1").is_none());
+    match Form::parse(b"") {
+        Some(form) => assert!(form.pairs().is_empty()),
+        None => assert!(false),
+    }
+}
+
+#[test]
+fn text_that_is_not_utf8_is_not_a_str() {
+    match Form::parse(b"a=%ff") {
+        Some(form) => {
+            assert!(form.get("a") == Some([0xffu8].as_slice()));
+            assert!(form.get_str("a").is_none());
+        }
+        None => assert!(false),
+    }
+}
+
+fn table() -> Routes<u32> {
+    Routes::new()
+        .add("GET", "/health", 1)
+        .add("GET", "/api/rounds", 2)
+        .add("POST", "/api/rounds", 3)
+        .add("GET", "/api/rounds/{rid:int}", 4)
+        .add("POST", "/api/rounds/{rid:int}/take", 5)
+        .add("GET", "/relay/{rid:int}/{agent}", 6)
+        .add("POST", "/relay/{rid:int}/{agent}", 7)
+        .add("GET", "/", 8)
+}
+
+fn found(routes: &Routes<u32>, method: &str, path: &str) -> Option<u32> {
+    match routes.find(method, path) {
+        Matched::Found { target, .. } => Some(*target),
+        _ => None,
+    }
+}
+
+#[test]
+fn literal_routes_match_by_method_and_path() {
+    let routes = table();
+    assert!(routes.len() == 8);
+    assert!(found(&routes, "GET", "/health") == Some(1));
+    assert!(found(&routes, "GET", "/api/rounds") == Some(2));
+    assert!(found(&routes, "POST", "/api/rounds") == Some(3));
+    assert!(found(&routes, "GET", "/") == Some(8));
+}
+
+#[test]
+fn head_is_answered_by_a_get_row() {
+    let routes = table();
+    assert!(found(&routes, "HEAD", "/health") == Some(1));
+}
+
+#[test]
+fn int_parameters_take_digits_only() {
+    let routes = table();
+    match routes.find("GET", "/api/rounds/42") {
+        Matched::Found { target, params } => {
+            assert!(*target == 4);
+            assert!(params.int("rid") == Some(42));
+            assert!(params.get_str("rid") == Some("42"));
+        }
+        _ => assert!(false),
+    }
+    assert!(found(&routes, "GET", "/api/rounds/4x2").is_none());
+    assert!(found(&routes, "GET", "/api/rounds/-1").is_none());
+    assert!(found(&routes, "GET", "/api/rounds/").is_none());
+    assert!(found(&routes, "GET", "/api/rounds/99999999999999999999").is_none());
+}
+
+#[test]
+fn segment_parameters_are_decoded_and_never_empty() {
+    let routes = table();
+    match routes.find("POST", "/relay/7/gpt%20five") {
+        Matched::Found { target, params } => {
+            assert!(*target == 7);
+            assert!(params.int("rid") == Some(7));
+            assert!(params.get_str("agent") == Some("gpt five"));
+            assert!(params.entries().len() == 2);
+        }
+        _ => assert!(false),
+    }
+    assert!(found(&routes, "GET", "/relay/7/").is_none());
+    assert!(found(&routes, "GET", "/relay/7/a/b").is_none());
+    assert!(found(&routes, "GET", "/relay/7/%zz").is_none());
+}
+
+#[test]
+fn a_known_path_with_another_method_is_405_with_allow() {
+    let routes = table();
+    match routes.find("DELETE", "/api/rounds") {
+        Matched::MethodNotAllowed { allow } => assert!(allow.as_str() == "GET, POST"),
+        _ => assert!(false),
+    }
+    match routes.find("GET", "/api/rounds/3/take") {
+        Matched::MethodNotAllowed { allow } => assert!(allow.as_str() == "POST"),
+        _ => assert!(false),
+    }
+}
+
+#[test]
+fn an_unknown_path_is_404() {
+    let routes = table();
+    assert!(matches!(routes.find("GET", "/nope"), Matched::NotFound));
+    assert!(matches!(routes.find("GET", "/health/"), Matched::NotFound));
+    assert!(matches!(routes.find("GET", ""), Matched::NotFound));
+    assert!(matches!(routes.find("GET", "//"), Matched::NotFound));
+}
+
+#[test]
+fn braces_that_are_not_a_parameter_are_literal() {
+    let routes: Routes<u32> = Routes::new().add("GET", "/a/{}", 1).add("GET", "/b/{", 2);
+    assert!(found(&routes, "GET", "/a/{}") == Some(1));
+    assert!(found(&routes, "GET", "/a/x").is_none());
+    assert!(found(&routes, "GET", "/b/{") == Some(2));
+    assert!(found(&routes, "GET", "/b/x").is_none());
+}

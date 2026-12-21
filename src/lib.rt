@@ -1,0 +1,30 @@
+//! rattle_http: what a small web app needs on top of `exo_http_rt`, the verified HTTP/1.1
+//! server transport (bigthonk/exograph, Apache-2.0).
+//!
+//! `exo_http_rt` already parses requests (Content-Length / Transfer-Encoding conflicts,
+//! duplicate lengths, bare CR and LF, header-name syntax, chunked bodies, every size cap),
+//! serialises responses, and runs the accept loop with keep-alive. What it leaves to the
+//! application is deciding which code answers a request. This crate adds that:
+//!
+//! - `route`: a table of `(method, pattern)` rows. A pattern is a path whose segments are
+//!   literal, `{name}` (one non-empty segment, percent-decoded) or `{name:int}` (one or
+//!   more ASCII digits that fit in a `u64`). A lookup is `Found`, `NotFound` (answer 404)
+//!   or `MethodNotAllowed` with the `allow` header value (answer 405). `HEAD` matches a
+//!   `GET` row.
+//! - `form`: `application/x-www-form-urlencoded` decoding, for query strings and for form
+//!   bodies: pairs split at `&` and the first `=`, `+` read as a space, `%XX` escapes
+//!   decoded, a malformed escape refused.
+//!
+//! Everything here is pure and `#[total]`: it ends, it does not panic, and it does no IO.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+pub mod form;
+pub mod route;
+
+pub use form::{Form, percent_decode};
+pub use route::{Matched, Params, Routes};
+
+#[cfg(test)]
+mod tests;

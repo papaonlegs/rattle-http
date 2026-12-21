@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "rattle_http",
+    deps = [
+        "@exo_http_rt",
+        "@rattle//library/std",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+rattle_test(
+    name = "rattle_http_test",
+    size = "small",
+    crate = ":rattle_http",
+)
